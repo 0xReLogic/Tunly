@@ -131,7 +131,7 @@ and start tunneling.
    ```
 4. When prompted, get a token from `http://your-server.com:8080/token` and paste it
 5. Enter your local address when prompted (default: `127.0.0.1:80`)
-6. The client will print your **Public URL**, e.g., `https://your-server.com/s/<session>/` — share this URL
+6. The client will print your **Public URL**, e.g., `https://your-server.com/s/<session>/` - share this URL
 7. View the session log: `https://your-server.com/s/<session>/_log`
 
 > Notes:
@@ -171,7 +171,7 @@ The frontend will be available at `http://localhost:3000` and forward token requ
 
 If building from source:
 
-- **Self-host** — run your own server, then point client to it.
+- **Self-host** - run your own server, then point client to it.
 
   1) Start server (ephemeral token mode):
   ```
@@ -273,7 +273,9 @@ When running server-only, use the API directly:
 - **Tunnels View**: Monitor all active tunnels with session ID, request count, status, creation time, and last activity
 - **Requests Log**: Real-time request history showing method, URI, HTTP status, and latency
 - **Statistics**: Active tunnel count, total requests, uptime, and server status
-- **Settings**: View server configuration and system information
+- **Health & Metrics**: Inspect server/tunnel health, uptime, latency, error rate, request activity, and traffic volume
+- **Managed Tokens**: Create, list, rotate, and revoke scoped tokens from the dashboard
+- **Settings**: View server configuration and system information, including the running version
 
 ### API Endpoints
 
@@ -288,11 +290,13 @@ When running server-only, use the API directly:
 | `/healthz` | GET | Plain-text health check for existing deployments |
 | `/metrics` | GET | Prometheus metrics |
 
-Dashboard API endpoints return JSON and auto-refresh every 5 seconds. `/metrics` returns Prometheus text format.
+Dashboard API endpoints return JSON and auto-refresh every 5 seconds. The health and metrics view uses the Prometheus counters exposed at `/metrics`.
 
 ### Managed tokens
 
 Set `TUNLY_ADMIN_KEY` to enable the token-management API. Send it in the `X-Admin-Key` header over HTTPS:
+
+In the dashboard, open **Managed Tokens** and enter this key to manage tokens. The key is kept only in the page's memory and is cleared on refresh; serve the dashboard over HTTPS when managing production tokens.
 
 ```bash
 curl -H "X-Admin-Key: $TUNLY_ADMIN_KEY" https://your-server/admin/tokens
@@ -304,10 +308,10 @@ curl -X POST https://your-server/admin/tokens \
 
 The create and rotate responses return the secret once; only its SHA-256 hash is stored. The list API returns metadata, never token secrets. `tunnel:connect` allows a WebSocket connection, while `tunnel:proxy` allows that connection to proxy HTTP requests. Omit `expires_in_secs` for a non-expiring token. Token metadata and revocations persist in `tokens.sqlite3` under `TUNLY_DATA_DIR` (default: `./.tunly`).
 
-- `GET /admin/tokens` — list token metadata
-- `POST /admin/tokens` — create a token (`created_by`, optional `expires_in_secs`, and `permissions`)
-- `POST /admin/tokens/revoke` — revoke by `{"id":"tok_..."}`
-- `POST /admin/tokens/rotate` — revoke and replace by `{"id":"tok_..."}`
+- `GET /admin/tokens` - list token metadata
+- `POST /admin/tokens` - create a token (`created_by`, optional `expires_in_secs`, and `permissions`)
+- `POST /admin/tokens/revoke` - revoke by `{"id":"tok_..."}`
+- `POST /admin/tokens/rotate` - revoke and replace by `{"id":"tok_..."}`
 
 `TUNLY_ADMIN_KEY` is separate from `TUNLY_INTERNAL_KEY`, which only protects ephemeral `/token` issuance. Admin routes return `503` when token management is not configured.
 
@@ -330,19 +334,19 @@ The backend integration suite also includes a concurrent proxy test.
 You can configure Tunly using environment variables. See the `.env.example` files in the root, `backend/`, and `frontend/` directories for templates.
 
 - **Server env**:
-  - `PORT` (from platform, e.g., Render, Koyeb) — server listens on this port automatically.
-  - `TUNLY_TOKEN` — optional; if set, server uses fixed-token mode. If not set and `--token` is not provided, server uses ephemeral mode with `/token` issuance.
-  - `TUNLY_INTERNAL_KEY` — optional; if set, restricts `/token` access to requests providing this key in the `X-Internal-Key` header (prevents direct `curl` requests to your backend).
-  - `TUNLY_ADMIN_KEY` — optional high-entropy secret that enables `/admin/tokens`.
-  - `TUNLY_DATA_DIR` — persistent data directory for managed token metadata (default: `./.tunly`).
-  - `TUNLY_ACME_DOMAINS`, `TUNLY_ACME_EMAILS`, `TUNLY_ACME_CACHE` — optional automatic TLS configuration.
+  - `PORT` (from platform, e.g., Render, Koyeb) - server listens on this port automatically.
+  - `TUNLY_TOKEN` - optional; if set, server uses fixed-token mode. If not set and `--token` is not provided, server uses ephemeral mode with `/token` issuance.
+  - `TUNLY_INTERNAL_KEY` - optional; if set, restricts `/token` access to requests providing this key in the `X-Internal-Key` header (prevents direct `curl` requests to your backend).
+  - `TUNLY_ADMIN_KEY` - optional high-entropy secret that enables `/admin/tokens`.
+  - `TUNLY_DATA_DIR` - persistent data directory for managed token metadata (default: `./.tunly`).
+  - `TUNLY_ACME_DOMAINS`, `TUNLY_ACME_EMAILS`, `TUNLY_ACME_CACHE` - optional automatic TLS configuration.
 - **Client config**:
   - `config.txt` with `token: <value>` (tolerant to `token=`/`token:`/`tokenn`).
   - Or env `TUNLY_TOKEN`.
   - Or runtime fetch via `--token-url http://<server>:<port>/token` (ephemeral mode).
 - **Frontend env**:
-  - `BACKEND_BASE_URL` — base URL of your Tunly backend (e.g., `https://<your-app>.koyeb.app` or your custom domain). Used by the Next.js proxy route `app/api/token/route.ts` to call `/token`.
-  - `TUNLY_INTERNAL_KEY` — must match the server's key to allow the frontend to fetch tokens securely via the Next.js API route.
+  - `BACKEND_BASE_URL` - base URL of your Tunly backend (e.g., `https://<your-app>.koyeb.app` or your custom domain). Used by the Next.js proxy route `app/api/token/route.ts` to call `/token`.
+  - `TUNLY_INTERNAL_KEY` - must match the server's key to allow the frontend to fetch tokens securely via the Next.js API route.
 - **Deploy on Koyeb**:
   - Source: Docker → Dockerfile path: `backend/Dockerfile`
   - Health check: `GET /healthz`
@@ -380,11 +384,11 @@ You can configure Tunly using environment variables. See the `.env.example` file
 
 ## API Endpoints
 
-- `GET /healthz` — health check
-- `GET /token` — issue ephemeral token (available only in Ephemeral mode)
-- `GET /ws?sid=<session>` — WebSocket entrypoint (use `Authorization: Bearer <token>` header)
-- `GET /s/:sid/_log` — recent paths accessed for the session
-- `ANY /s/:sid/<...>` — proxied traffic routed to the connected client
+- `GET /healthz` - health check
+- `GET /token` - issue ephemeral token (available only in Ephemeral mode)
+- `GET /ws?sid=<session>` - WebSocket entrypoint (use `Authorization: Bearer <token>` header)
+- `GET /s/:sid/_log` - recent paths accessed for the session
+- `ANY /s/:sid/<...>` - proxied traffic routed to the connected client
 
 ## Troubleshooting
 
@@ -406,5 +410,5 @@ You can configure Tunly using environment variables. See the `.env.example` file
 
 ## License
 
-MIT License — free to use for commercial and non-commercial purposes.
+MIT License - free to use for commercial and non-commercial purposes.
  

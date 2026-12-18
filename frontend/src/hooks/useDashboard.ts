@@ -5,7 +5,15 @@ export interface TunnelInfo {
   created_at: number;
   last_seen: number;
   total_requests: number;
+  bytes_in: number;
+  bytes_out: number;
   status: 'active' | 'idle';
+}
+
+export interface ServerHealth {
+  status: string;
+  uptime_secs: number;
+  active_tunnels: number;
 }
 
 export interface ServerStats {
@@ -25,6 +33,7 @@ export interface RequestLog {
 export const useDashboard = () => {
   const [tunnels, setTunnels] = useState<TunnelInfo[]>([]);
   const [stats, setStats] = useState<ServerStats | null>(null);
+  const [serverHealth, setServerHealth] = useState<ServerHealth | null>(null);
   const [requests, setRequests] = useState<RequestLog[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -34,23 +43,28 @@ export const useDashboard = () => {
       setError(null);
       
       // Fetch all data in parallel
-      const [tunnelsRes, statsRes, requestsRes] = await Promise.all([
+      const [tunnelsRes, statsRes, requestsRes, healthRes] = await Promise.all([
         fetch('/api/tunnels'),
         fetch('/api/stats'),
         fetch('/api/requests'),
+        fetch('/api/health'),
       ]);
 
-      if (!tunnelsRes.ok || !statsRes.ok || !requestsRes.ok) {
+      if (!tunnelsRes.ok || !statsRes.ok || !requestsRes.ok || !healthRes.ok) {
         throw new Error('Failed to fetch dashboard data');
       }
 
-      const tunnelsData = await tunnelsRes.json();
-      const statsData = await statsRes.json();
-      const requestsData = await requestsRes.json();
+      const [tunnelsData, statsData, requestsData, healthData] = await Promise.all([
+        tunnelsRes.json(),
+        statsRes.json(),
+        requestsRes.json(),
+        healthRes.json(),
+      ]);
 
       setTunnels(tunnelsData);
       setStats(statsData);
       setRequests(requestsData);
+      setServerHealth(healthData);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unknown error');
     } finally {
@@ -66,5 +80,13 @@ export const useDashboard = () => {
     return () => clearInterval(interval);
   }, []);
 
-  return { tunnels, stats, requests, loading, error, refetch: fetchData };
+  return {
+    tunnels,
+    stats,
+    serverHealth,
+    requests,
+    loading,
+    error,
+    refetch: fetchData,
+  };
 };

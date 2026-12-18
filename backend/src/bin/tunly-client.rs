@@ -60,8 +60,8 @@ fn generate_session_id() -> String {
 async fn main() {
     tunly::init_tracing();
     let args = ClientArgs::parse();
-    // Initialize Rustls crypto provider (required for rustls 0.23 when using ring)
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install the provider before constructing TLS clients.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     tracing::info!(event = "client_started");
 

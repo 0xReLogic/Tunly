@@ -91,7 +91,7 @@ async fn main() {
         .map(|email| email.trim().to_string())
         .filter(|email| !email.is_empty())
         .collect::<Vec<_>>();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Auth mode: if --token or TUNLY_TOKEN provided => Fixed, else Ephemeral tokens via /token
     let auth_mode = resolve_auth_mode(

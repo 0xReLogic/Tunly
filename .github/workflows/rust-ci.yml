@@ -105,8 +105,7 @@ jobs:
 
       - name: Run security audit
         working-directory: ./backend
-        # rsa has no fixed release; it is already documented in backend/deny.toml.
-        run: cargo audit --ignore RUSTSEC-2023-0071
+        run: cargo audit
 
   cargo-deny:
     name: Cargo Deny

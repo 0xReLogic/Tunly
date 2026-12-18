@@ -3,13 +3,16 @@
 import { useState } from 'react';
 import { useDashboard } from '../../src/hooks/useDashboard';
 import { Button } from '../../src/components/ui/button';
+import { HealthMetricsPanel } from '../../src/components/HealthMetricsPanel';
+import { ManagedTokensPanel } from '../../src/components/ManagedTokensPanel';
+import packageJson from '../../package.json';
 
 // Format bytes to human readable
 function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B';
   const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
   return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
 }
 
@@ -19,20 +22,18 @@ export default function DashboardPage() {
   const [showTokenDialog, setShowTokenDialog] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   
-  const { tunnels, stats, requests, loading, error } = useDashboard();
+  const { tunnels, stats, serverHealth, requests, loading, error } = useDashboard();
 
   const handleGenerateToken = async () => {
     try {
-      const response = await fetch('/token', {
-        method: 'GET',
-        headers: { 
-          'Content-Type': 'application/json',
-        },
-      });
-
-      if (!response.ok) throw new Error('Failed to generate token');
-
+      const response = await fetch('/api/token', { cache: 'no-store' });
       const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.body || data.message || 'Failed to generate token');
+      }
+      if (typeof data.token !== 'string' || !data.token) {
+        throw new Error('The token service returned an invalid response.');
+      }
       setGeneratedToken(data.token);
       setShowTokenDialog(true);
     } catch (err) {
@@ -44,17 +45,23 @@ export default function DashboardPage() {
     }
   };
 
-  const copyToClipboard = () => {
+  const copyToClipboard = async () => {
     if (generatedToken) {
-      navigator.clipboard.writeText(generatedToken);
-      setMessage({ type: 'success', text: 'Token copied to clipboard' });
-      setTimeout(() => setMessage(null), 2000);
+      try {
+        await navigator.clipboard.writeText(generatedToken);
+        setMessage({ type: 'success', text: 'Token copied to clipboard' });
+        setTimeout(() => setMessage(null), 2000);
+      } catch {
+        setMessage({ type: 'error', text: 'Clipboard access was denied.' });
+      }
     }
   };
 
   const tabs = [
     { label: `Tunnels (${tunnels.length})`, id: 'tunnels' },
     { label: `Requests (${requests.length})`, id: 'requests' },
+    { label: 'Health & Metrics', id: 'health' },
+    { label: 'Managed Tokens', id: 'tokens' },
     { label: 'Settings', id: 'settings' },
   ];
 
@@ -70,7 +77,8 @@ export default function DashboardPage() {
           </div>
           <div className="text-right">
             <p className="text-sm font-medium text-slate-600 dark:text-slate-400">
-              {tunnels.length} tunnel{tunnels.length !== 1 ? 's' : ''} active
+              {serverHealth?.active_tunnels ?? tunnels.length} tunnel
+              {(serverHealth?.active_tunnels ?? tunnels.length) !== 1 ? 's' : ''} connected
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-500 mt-1">
               {stats?.total_requests || 0} total requests
@@ -130,10 +138,24 @@ export default function DashboardPage() {
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 shadow-sm hover:shadow-md transition-shadow">
                   <p className="text-slate-600 dark:text-slate-400 text-sm font-medium mb-2">Status</p>
                   <div className="flex items-center gap-2">
-                    <div className="w-3 h-3 bg-green-500 rounded-full animate-pulse"></div>
-                    <p className="text-xl font-bold text-green-600 dark:text-green-400">Online</p>
+                    <div
+                      className={`w-3 h-3 rounded-full ${
+                        serverHealth?.status === 'ok' ? 'bg-green-500 animate-pulse' : 'bg-red-500'
+                      }`}
+                    ></div>
+                    <p
+                      className={`text-xl font-bold ${
+                        serverHealth?.status === 'ok'
+                          ? 'text-green-600 dark:text-green-400'
+                          : 'text-red-600 dark:text-red-400'
+                      }`}
+                    >
+                      {serverHealth?.status === 'ok' ? 'Online' : 'Unavailable'}
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">System healthy</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
+                    {serverHealth ? `${serverHealth.active_tunnels} tunnels connected` : 'Health check unavailable'}
+                  </p>
                 </div>
               </div>
             )}
@@ -182,7 +204,7 @@ export default function DashboardPage() {
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                            {tunnels.map((tunnel: any) => (
+                            {tunnels.map((tunnel) => (
                               <tr key={tunnel.session_id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
                                 <td className="py-3 px-4">
                                   <code className="text-xs font-mono bg-slate-100 dark:bg-slate-800 px-2 py-1 rounded text-slate-900 dark:text-slate-100">
@@ -234,13 +256,13 @@ export default function DashboardPage() {
                             <tr>
                               <th className="text-left py-3 px-4 text-sm font-semibold text-slate-700 dark:text-slate-300">Timestamp</th>
                               <th className="text-left py-3 px-4 text-sm font-semibold text-slate-700 dark:text-slate-300">Method</th>
-                              <th className="text-left py-3 px-4 text-sm font-semibold text-slate-700 dark:text-slate-300">Path</th>
-                              <th className="text-right py-3 px-4 text-sm font-semibold text-slate-700 dark:text-slate-300">Bytes In</th>
-                              <th className="text-right py-3 px-4 text-sm font-semibold text-slate-700 dark:text-slate-300">Bytes Out</th>
+                              <th className="text-left py-3 px-4 text-sm font-semibold text-slate-700 dark:text-slate-300">URI</th>
+                              <th className="text-right py-3 px-4 text-sm font-semibold text-slate-700 dark:text-slate-300">Status</th>
+                              <th className="text-right py-3 px-4 text-sm font-semibold text-slate-700 dark:text-slate-300">Latency</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                            {requests.slice(0, 50).map((req: any, idx: number) => (
+                            {requests.slice(0, 50).map((req, idx: number) => (
                               <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
                                 <td className="py-3 px-4 text-sm text-slate-600 dark:text-slate-400 font-mono text-xs">
                                   {new Date(req.timestamp * 1000).toLocaleTimeString()}
@@ -251,13 +273,23 @@ export default function DashboardPage() {
                                   </span>
                                 </td>
                                 <td className="py-3 px-4 text-sm text-slate-900 dark:text-slate-100 font-mono">
-                                  {req.path}
+                                  {req.uri}
                                 </td>
                                 <td className="py-3 px-4 text-sm text-right text-slate-600 dark:text-slate-400">
-                                  {(req.bytes_in / 1024).toFixed(1)} KB
+                                  <span
+                                    className={`rounded px-2 py-1 text-xs font-semibold ${
+                                      req.status >= 500
+                                        ? 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
+                                        : req.status >= 400
+                                          ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+                                          : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+                                    }`}
+                                  >
+                                    {req.status}
+                                  </span>
                                 </td>
                                 <td className="py-3 px-4 text-sm text-right text-slate-600 dark:text-slate-400">
-                                  {(req.bytes_out / 1024).toFixed(1)} KB
+                                  {req.latency_ms} ms
                                 </td>
                               </tr>
                             ))}
@@ -268,14 +300,18 @@ export default function DashboardPage() {
                   </div>
                 )}
 
+                {tabValue === 2 && <HealthMetricsPanel tunnels={tunnels} />}
+
+                {tabValue === 3 && <ManagedTokensPanel />}
+
                 {/* Settings Tab */}
-                {tabValue === 2 && (
+                {tabValue === 4 && (
                   <div className="space-y-8">
                     {/* Authentication Section */}
                     <div className="border-b border-slate-200 dark:border-slate-800 pb-8">
                       <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-2">Authentication</h3>
                       <p className="text-sm text-slate-600 dark:text-slate-400 mb-6">
-                        Generate a token to authenticate with the Tunly CLI. Tokens expire after 5 minutes of inactivity.
+                        Generate a single-use token for the Tunly CLI. Ephemeral tokens expire after about 5 minutes.
                       </p>
                       <Button onClick={handleGenerateToken} className="bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900">
                         Generate New Token
@@ -288,13 +324,19 @@ export default function DashboardPage() {
                       <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
                         <div className="bg-slate-50 dark:bg-slate-800/50 rounded-lg p-4 border border-slate-200 dark:border-slate-700">
                           <p className="text-xs font-semibold text-slate-600 dark:text-slate-400 uppercase mb-1">Version</p>
-                          <p className="font-mono text-sm font-bold text-slate-900 dark:text-white">0.4.0</p>
+                          <p className="font-mono text-sm font-bold text-slate-900 dark:text-white">
+                            {packageJson.version}
+                          </p>
                         </div>
                         <div className="bg-slate-50 dark:bg-slate-800/50 rounded-lg p-4 border border-slate-200 dark:border-slate-700">
                           <p className="text-xs font-semibold text-slate-600 dark:text-slate-400 uppercase mb-1">Status</p>
                           <p className="font-mono text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                            <span className="w-2 h-2 bg-slate-900 dark:bg-white rounded-full"></span>
-                            Running
+                            <span
+                              className={`w-2 h-2 rounded-full ${
+                                serverHealth?.status === 'ok' ? 'bg-green-500' : 'bg-red-500'
+                              }`}
+                            ></span>
+                            {serverHealth?.status === 'ok' ? 'Healthy' : 'Unavailable'}
                           </p>
                         </div>
                         <div className="bg-slate-50 dark:bg-slate-800/50 rounded-lg p-4 border border-slate-200 dark:border-slate-700">
@@ -427,7 +469,10 @@ export default function DashboardPage() {
             />
             <div className="flex gap-3">
               <Button
-                onClick={() => setShowTokenDialog(false)}
+                onClick={() => {
+                  setShowTokenDialog(false);
+                  setGeneratedToken(null);
+                }}
                 variant="outline"
                 className="flex-1"
               >

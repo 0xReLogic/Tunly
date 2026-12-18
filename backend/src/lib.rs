@@ -442,6 +442,8 @@ pub fn log_request_to_db(
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let now = i64::try_from(now)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
 
     conn.execute(
         "INSERT INTO request_logs (session_id, timestamp, method, uri, status, latency_ms) 
@@ -553,11 +555,9 @@ pub async fn ws_handler(
             AuthMode::Fixed(_) => None,
             AuthMode::Ephemeral => {
                 let ip = extract_real_ip(&addr, &headers);
-                match decode::<Claims>(
-                    &token,
-                    &DecodingKey::from_secret(&state.jwt_secret),
-                    &Validation::default(),
-                ) {
+                match DecodingKey::from_secret(&state.jwt_secret)
+                    .and_then(|key| decode::<Claims>(&token, &key, &Validation::default()))
+                {
                     Ok(data) => {
                         let claims = data.claims;
                         if claims.ip != ip || claims.sub != sid {
@@ -682,11 +682,9 @@ pub async fn token_endpoint(
         jti: jti.clone(),
     };
 
-    let token = match encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(&state.jwt_secret),
-    ) {
+    let token = match EncodingKey::from_secret(&state.jwt_secret)
+        .and_then(|key| encode(&Header::default(), &claims, &key))
+    {
         Ok(t) => t,
         Err(e) => {
             tracing::error!(event = "jwt_encode_failed", error = %e);

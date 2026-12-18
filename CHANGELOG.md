@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Persistent managed tokens with scoped permissions, expiry, revocation, and rotation
 - Health and readiness endpoints, tunnel health reporting, and Prometheus metrics
+- Dashboard health/metrics visualization and managed-token controls
 - JSON server/client logs and systemd deployment examples
 - A dashboard lock-path performance benchmark
 
