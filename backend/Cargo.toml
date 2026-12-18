@@ -1,6 +1,6 @@
 [package]
 name = "tunly"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "A lightweight, self-hosted HTTP tunnel for exposing local applications to the internet."
@@ -49,6 +49,7 @@ urlencoding = "2.1.3"
 rand = "0.10.1"
 rustls = { version = "0.23.38", default-features = false, features = ["ring", "std"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10.9"
 
 [features]
 http2 = []

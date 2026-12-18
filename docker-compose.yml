@@ -6,7 +6,7 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        TUNLY_VERSION: v0.4.0
+        TUNLY_VERSION: v0.5.0
     ports:
       - "8080:8080"
     environment:
@@ -14,9 +14,13 @@ services:
       TUNLY_TOKEN: ""
       # Optional: Internal key to protect /token endpoint
       TUNLY_INTERNAL_KEY: ""
+      # Required to enable /admin/tokens management APIs
+      TUNLY_ADMIN_KEY: ${TUNLY_ADMIN_KEY:-}
+      TUNLY_DATA_DIR: /var/lib/tunly
+      TUNLY_ACME_CACHE: /var/lib/tunly/acme
     volumes:
-      # Optional: Persist ACME certificates
-      - tunly_acme:/var/lib/tunly/acme
+      - tunly_data:/var/lib/tunly
+    command: ["--bind", "0.0.0.0:8080", "--acme-cache", "/var/lib/tunly/acme"]
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/healthz"]
@@ -45,5 +49,5 @@ services:
       start_period: 10s
 
 volumes:
-  tunly_acme:
+  tunly_data:
     driver: local

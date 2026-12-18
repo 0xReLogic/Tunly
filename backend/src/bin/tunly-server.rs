@@ -11,7 +11,13 @@ use futures::StreamExt;
 use rand::Rng;
 use rustls_acme::{caches::DirCache, AcmeConfig};
 use tokio::sync::{Mutex, RwLock};
-use tunly::{AppState, AuthMode, Metrics, SESSION_IDLE_TTL_SECS};
+use tunly::{token_store::TokenStore, AppState, AuthMode, Metrics, SESSION_IDLE_TTL_SECS};
+
+fn resolve_auth_mode(token: Option<String>) -> AuthMode {
+    token
+        .filter(|token| !token.trim().is_empty())
+        .map_or(AuthMode::Ephemeral, AuthMode::Fixed)
+}
 
 #[derive(Parser, Debug, Clone)]
 #[command(name = "tunly-server", about = "Tunly Server")]
@@ -45,11 +51,15 @@ struct ServerArgs {
     internal_key: Option<String>,
 
     /// Domain(s) for automatic Let's Encrypt certificates via TLS-ALPN.
-    #[arg(long = "acme-domain", value_delimiter = ',')]
+    #[arg(
+        long = "acme-domain",
+        env = "TUNLY_ACME_DOMAINS",
+        value_delimiter = ','
+    )]
     acme_domains: Vec<String>,
 
     /// Email address(es) for ACME account contact information.
-    #[arg(long = "acme-email", value_delimiter = ',')]
+    #[arg(long = "acme-email", env = "TUNLY_ACME_EMAILS", value_delimiter = ',')]
     acme_emails: Vec<String>,
 
     /// Use the Let's Encrypt staging environment instead of production.
@@ -57,26 +67,38 @@ struct ServerArgs {
     acme_staging: bool,
 
     /// Persistent ACME account and certificate cache directory.
-    #[arg(long, default_value = "./.tunly/acme")]
+    #[arg(long, env = "TUNLY_ACME_CACHE", default_value = "./.tunly/acme")]
     acme_cache: PathBuf,
+
+    /// Persistent server data directory (env: TUNLY_DATA_DIR).
+    #[arg(long, env = "TUNLY_DATA_DIR", default_value = "./.tunly")]
+    data_dir: PathBuf,
 }
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
+    tunly::init_tracing();
     let args = ServerArgs::parse();
+    let acme_domains = args
+        .acme_domains
+        .iter()
+        .map(|domain| domain.trim().to_string())
+        .filter(|domain| !domain.is_empty())
+        .collect::<Vec<_>>();
+    let acme_emails = args
+        .acme_emails
+        .iter()
+        .map(|email| email.trim().to_string())
+        .filter(|email| !email.is_empty())
+        .collect::<Vec<_>>();
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Auth mode: if --token or TUNLY_TOKEN provided => Fixed, else Ephemeral tokens via /token
-    let auth_mode = if let Some(t) = args
-        .token
-        .clone()
-        .or_else(|| std::env::var("TUNLY_TOKEN").ok())
-    {
-        AuthMode::Fixed(t)
-    } else {
-        AuthMode::Ephemeral
-    };
+    let auth_mode = resolve_auth_mode(
+        args.token
+            .clone()
+            .or_else(|| std::env::var("TUNLY_TOKEN").ok()),
+    );
 
     let jwt_secret = if let Some(secret) = args.jwt_secret {
         secret.into_bytes()
@@ -86,7 +108,15 @@ async fn main() {
         secret
     };
 
+    std::fs::create_dir_all(&args.data_dir).expect("failed to create Tunly data directory");
+    let token_store = TokenStore::open(args.data_dir.join("tokens.sqlite3"))
+        .expect("failed to initialize persistent token store");
+    let admin_key = std::env::var("TUNLY_ADMIN_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty());
+
     let state = Arc::new(AppState {
+        started_at: Instant::now(),
         _token: match &auth_mode {
             AuthMode::Fixed(t) => t.clone(),
             AuthMode::Ephemeral => String::new(),
@@ -96,10 +126,13 @@ async fn main() {
         jwt_secret,
         issued_tokens: Mutex::new(HashMap::new()),
         sessions: RwLock::new(HashMap::new()),
+        seen_sessions: Mutex::new(HashMap::new()),
         rl: Mutex::new(HashMap::new()),
         proxy_rl: Mutex::new(HashMap::new()),
         allow_token_query: args.allow_token_query,
-        internal_key: args.internal_key,
+        internal_key: args.internal_key.filter(|key| !key.trim().is_empty()),
+        admin_key,
+        token_store: Arc::new(Mutex::new(token_store)),
         metrics: Metrics::new(),
     });
 
@@ -118,7 +151,7 @@ async fn main() {
                 issued.retain(|_, (_ip, exp, _sid)| *exp > now);
                 let removed = before.saturating_sub(issued.len());
                 if removed > 0 {
-                    tracing::info!("GC: removed {} expired token(s)", removed);
+                    tracing::info!(event = "expired_ephemeral_tokens_pruned", count = removed);
                 }
             }
         });
@@ -132,6 +165,9 @@ async fn main() {
             loop {
                 ticker.tick().await;
                 let now = Instant::now();
+                gc_state.seen_sessions.lock().await.retain(|_, last_seen| {
+                    now.duration_since(*last_seen).as_secs() < SESSION_IDLE_TTL_SECS
+                });
                 // snapshot
                 let entries: Vec<(String, Arc<tunly::SessionState>)> = {
                     let sessions = gc_state.sessions.read().await;
@@ -147,6 +183,7 @@ async fn main() {
                         to_remove.push(sid);
                     }
                 }
+
                 if !to_remove.is_empty() {
                     let mut sessions = gc_state.sessions.write().await;
                     let mut removed = 0usize;
@@ -156,7 +193,7 @@ async fn main() {
                         }
                     }
                     if removed > 0 {
-                        tracing::info!("GC: removed {} stale session(s)", removed);
+                        tracing::info!(event = "idle_tunnels_pruned", count = removed);
                     }
                 }
             }
@@ -172,22 +209,19 @@ async fn main() {
         .parse()
         .expect("--bind must be like 0.0.0.0:9000 or use --host/--port");
 
-    if args.acme_domains.is_empty() {
-        tracing::info!("Tunly Server listening on http://{}", addr);
+    if acme_domains.is_empty() {
+        tracing::info!(event = "server_listening", transport = "http", bind = %addr);
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
         let svc = app.into_make_service_with_connect_info::<SocketAddr>();
         axum::serve(listener, svc).await.unwrap();
     } else {
         tracing::info!(
-            "Tunly Server listening with automatic TLS for {}",
-            args.acme_domains.join(", ")
+            event = "server_listening",
+            transport = "https",
+            domains = ?acme_domains
         );
-        let mut acme_state = AcmeConfig::new(args.acme_domains)
-            .contact(
-                args.acme_emails
-                    .iter()
-                    .map(|email| format!("mailto:{email}")),
-            )
+        let mut acme_state = AcmeConfig::new(acme_domains)
+            .contact(acme_emails.iter().map(|email| format!("mailto:{email}")))
             .cache_option(Some(DirCache::new(args.acme_cache)))
             .directory_lets_encrypt(!args.acme_staging)
             .state();
@@ -196,8 +230,8 @@ async fn main() {
         tokio::spawn(async move {
             while let Some(event) = acme_state.next().await {
                 match event {
-                    Ok(event) => tracing::info!("ACME event: {:?}", event),
-                    Err(error) => tracing::error!("ACME error: {:?}", error),
+                    Ok(event) => tracing::info!(event = "acme_event", details = ?event),
+                    Err(error) => tracing::error!(event = "acme_error", error = ?error),
                 }
             }
         });
@@ -207,5 +241,22 @@ async fn main() {
             .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_fixed_token_keeps_ephemeral_auth_enabled() {
+        assert!(matches!(
+            resolve_auth_mode(Some(" ".to_string())),
+            AuthMode::Ephemeral
+        ));
+        assert!(matches!(
+            resolve_auth_mode(Some("secret".to_string())),
+            AuthMode::Fixed(_)
+        ));
     }
 }

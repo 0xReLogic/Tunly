@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Persistent managed tokens with scoped permissions, expiry, revocation, and rotation
+- Health and readiness endpoints, tunnel health reporting, and Prometheus metrics
+- JSON server/client logs and systemd deployment examples
+- A dashboard lock-path performance benchmark
+
+### Changed
+- Dashboard session snapshots and WebSocket task cleanup are fully asynchronous
+- Docker images use persistent data storage and run as a non-root user
+
+### Fixed
+- Empty `TUNLY_TOKEN` values now preserve ephemeral-token mode
+- Release workflow validates the tag against Cargo and frontend versions
+
+## [0.4.0] - 2026-10-05
+
+### Added
+- Rebuilt the dashboard with shadcn/ui and Tailwind CSS, including tunnel, request, and settings views
+- Added real-time tunnel/request monitoring, bandwidth statistics, and system status
+- Added dashboard token generation and API endpoints for tunnels, stats, and requests
+
+### Changed
+- Migrated the dashboard from Material UI to shadcn/ui and Tailwind CSS
+- Removed legacy landing-page components and redirected the root route to the dashboard
+
+## [0.3.0] - 2026-10-05
+
+### Added
+- Added a universal macOS binary, native `tunly` CLI, LaunchAgent support, and Homebrew installation
+- Added automatic HTTPS through ACME/TLS-ALPN, persistent certificate caching, and staging mode
+- Published Tunly to crates.io
+
+### Changed
+- Improved token comparison and updated Rust/frontend dependencies and multi-platform CI
+
 ## [0.2.0] - 2026-04-13
 
 ### Added
@@ -47,7 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed Next.js build warnings by removing deprecated configuration keys
 - All Clippy warnings and formatting issues resolved for v0.2.0 release
 
-## [0.1.0] - 2026-02-04
+## [0.1.0] - 2026-02-03
 
 ### Added
 - Initial release of Tunly HTTP tunnel solution
@@ -85,6 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cargo-deny license checks passing
 - Security vulnerabilities addressed (log injection, cleartext logging)
 
-[Unreleased]: https://github.com/0xReLogic/Tunly/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/0xReLogic/Tunly/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/0xReLogic/Tunly/releases/tag/v0.4.0
+[0.3.0]: https://github.com/0xReLogic/Tunly/releases/tag/v0.3.0
 [0.2.0]: https://github.com/0xReLogic/Tunly/releases/tag/v0.2.0
 [0.1.0]: https://github.com/0xReLogic/Tunly/releases/tag/v0.1.0

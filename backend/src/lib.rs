@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -16,7 +16,7 @@ use axum::{
     },
     http::{HeaderMap, Request, StatusCode, Uri},
     response::{IntoResponse, Response},
-    routing::{any, get},
+    routing::{any, get, post},
     Router,
 };
 use base64::{engine::general_purpose, Engine as _};
@@ -32,7 +32,24 @@ use std::io::Read;
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tower_http::normalize_path::NormalizePathLayer;
-use tower_http::trace::TraceLayer;
+use tracing_subscriber::EnvFilter;
+
+mod admin_tokens;
+pub mod token_store;
+
+use token_store::TokenStore;
+
+pub fn init_tracing() {
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(filter) => EnvFilter::try_new(filter).expect("RUST_LOG contains an invalid filter"),
+        Err(std::env::VarError::NotPresent) => EnvFilter::new("info"),
+        Err(error) => panic!("failed to read RUST_LOG: {error}"),
+    };
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(filter)
+        .init();
+}
 
 // Simple per-IP rate limit for /token: 10 requests per 60 seconds
 pub const RL_WINDOW_SECS: u64 = 60;
@@ -42,7 +59,7 @@ pub const RL_MAX_PER_WINDOW: u32 = 10;
 pub const PROXY_RL_WINDOW_SECS: u64 = 60;
 pub const PROXY_RL_MAX_PER_WINDOW: u32 = 120;
 
-fn fixed_token_matches(provided: &str, expected: &str) -> bool {
+pub(crate) fn fixed_token_matches(provided: &str, expected: &str) -> bool {
     provided.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
@@ -97,6 +114,25 @@ pub struct DashboardStats {
     pub uptime_secs: u64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ServerHealth {
+    pub status: &'static str,
+    pub uptime_secs: u64,
+    pub active_tunnels: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TunnelHealth {
+    pub session_id: String,
+    pub healthy: bool,
+    pub connection_state: &'static str,
+    pub last_seen: u64,
+    pub last_seen_secs_ago: u64,
+    pub error_rate: f64,
+    pub sampled_requests: usize,
+    pub uptime_secs: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DashboardRequest {
     pub timestamp: u64,
@@ -109,6 +145,7 @@ pub struct DashboardRequest {
 #[derive(Debug)]
 pub struct SessionState {
     pub outbound_tx: mpsc::Sender<ServerToClient>,
+    pub permissions: HashSet<String>,
     pub pending: Mutex<HashMap<u64, oneshot::Sender<ClientToServer>>>,
     pub _created_at: Instant,
     pub last_seen: Mutex<Instant>,
@@ -123,6 +160,18 @@ pub struct Metrics {
     pub proxy_requests: Counter,
     pub proxy_latency_seconds: Histogram,
     pub active_sessions: Gauge,
+    pub tunnels_total: Counter,
+    pub tunnels_online: Gauge,
+    pub connections_total: Counter,
+    pub active_connections: Gauge,
+    pub requests_total: Counter,
+    pub request_errors_total: Counter,
+    pub request_latency: Histogram,
+    pub bytes_in_total: Counter,
+    pub bytes_out_total: Counter,
+    pub reconnects_total: Counter,
+    pub auth_failures_total: Counter,
+    pub rate_limited_total: Counter,
 }
 
 impl Default for Metrics {
@@ -147,6 +196,54 @@ impl Metrics {
             "Current active WebSocket tunnel sessions",
         )
         .unwrap();
+        let tunnels_total =
+            Counter::new("tunly_tunnels_total", "Total tunnel sessions created").unwrap();
+        let tunnels_online =
+            Gauge::new("tunly_tunnels_online", "Currently connected tunnels").unwrap();
+        let connections_total = Counter::new(
+            "tunly_connections_total",
+            "Total successful WebSocket connections",
+        )
+        .unwrap();
+        let active_connections = Gauge::new(
+            "tunly_active_connections",
+            "Currently active WebSocket connections",
+        )
+        .unwrap();
+        let requests_total =
+            Counter::new("tunly_requests_total", "Total proxy requests received").unwrap();
+        let request_errors_total = Counter::new(
+            "tunly_request_errors_total",
+            "Total proxy requests with 5xx responses",
+        )
+        .unwrap();
+        let request_latency = Histogram::with_opts(HistogramOpts::new(
+            "tunly_request_latency",
+            "Proxy request latency in seconds",
+        ))
+        .unwrap();
+        let bytes_in_total = Counter::new(
+            "tunly_bytes_in_total",
+            "Total bytes received from proxy requests",
+        )
+        .unwrap();
+        let bytes_out_total = Counter::new(
+            "tunly_bytes_out_total",
+            "Total bytes returned by proxy requests",
+        )
+        .unwrap();
+        let reconnects_total = Counter::new(
+            "tunly_reconnects_total",
+            "Total reconnects for known tunnel sessions",
+        )
+        .unwrap();
+        let auth_failures_total =
+            Counter::new("tunly_auth_failures_total", "Total authentication failures").unwrap();
+        let rate_limited_total = Counter::new(
+            "tunly_rate_limited_total",
+            "Total requests rejected by rate limits",
+        )
+        .unwrap();
 
         registry.register(Box::new(proxy_requests.clone())).unwrap();
         registry
@@ -155,17 +252,58 @@ impl Metrics {
         registry
             .register(Box::new(active_sessions.clone()))
             .unwrap();
+        registry.register(Box::new(tunnels_total.clone())).unwrap();
+        registry.register(Box::new(tunnels_online.clone())).unwrap();
+        registry
+            .register(Box::new(connections_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(active_connections.clone()))
+            .unwrap();
+        registry.register(Box::new(requests_total.clone())).unwrap();
+        registry
+            .register(Box::new(request_errors_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(request_latency.clone()))
+            .unwrap();
+        registry.register(Box::new(bytes_in_total.clone())).unwrap();
+        registry
+            .register(Box::new(bytes_out_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(reconnects_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(auth_failures_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(rate_limited_total.clone()))
+            .unwrap();
 
         Self {
             registry,
             proxy_requests,
             proxy_latency_seconds,
             active_sessions,
+            tunnels_total,
+            tunnels_online,
+            connections_total,
+            active_connections,
+            requests_total,
+            request_errors_total,
+            request_latency,
+            bytes_in_total,
+            bytes_out_total,
+            reconnects_total,
+            auth_failures_total,
+            rate_limited_total,
         }
     }
 }
 
 pub struct AppState {
+    pub started_at: Instant,
     // For Fixed mode this holds the configured token; empty string in Ephemeral mode
     pub _token: String,
     pub req_id: AtomicU64,
@@ -176,6 +314,7 @@ pub struct AppState {
     pub issued_tokens: Mutex<HashMap<String, (String, Instant, String)>>,
     // session -> state
     pub sessions: RwLock<HashMap<String, Arc<SessionState>>>,
+    pub seen_sessions: Mutex<HashMap<String, Instant>>,
     // rate limit map: ip -> (count, window_start)
     pub rl: Mutex<HashMap<String, (u32, Instant)>>,
     // proxy rate limit map: ip -> (count, window_start)
@@ -184,6 +323,8 @@ pub struct AppState {
     pub allow_token_query: bool,
     /// (Optional) Internal key to restrict /token to frontend only
     pub internal_key: Option<String>,
+    pub admin_key: Option<String>,
+    pub token_store: Arc<Mutex<TokenStore>>,
     pub metrics: Metrics,
 }
 
@@ -329,6 +470,15 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_handler))
         .route("/token", get(token_endpoint))
         .route("/healthz", get(health))
+        .route("/health", get(server_health))
+        .route("/ready", get(readiness))
+        .route("/api/tunnels/{sid}/health", get(tunnel_health))
+        .route(
+            "/admin/tokens",
+            get(admin_tokens::list_tokens).post(admin_tokens::create_token),
+        )
+        .route("/admin/tokens/revoke", post(admin_tokens::revoke_token))
+        .route("/admin/tokens/rotate", post(admin_tokens::rotate_token))
         .route("/api/tunnels", get(api_tunnels))
         .route("/api/stats", get(api_stats))
         .route("/api/requests", get(api_requests))
@@ -339,7 +489,6 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .route("/s/{sid}/{*path}", any(proxy_handler_path))
         .fallback(fallback_404)
         .layer(NormalizePathLayer::trim_trailing_slash())
-        .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
@@ -378,6 +527,7 @@ pub async fn ws_handler(
         None
     };
     let Some(token) = token_str else {
+        state.metrics.auth_failures_total.inc();
         let msg = if state.allow_token_query {
             "missing token"
         } else {
@@ -386,43 +536,62 @@ pub async fn ws_handler(
         return (StatusCode::UNAUTHORIZED, msg).into_response();
     };
 
-    let token_ok = match &state.auth_mode {
-        AuthMode::Fixed(expected) => fixed_token_matches(&token, expected),
-        AuthMode::Ephemeral => {
-            let ip = extract_real_ip(&addr, &headers);
-            match decode::<Claims>(
-                &token,
-                &DecodingKey::from_secret(&state.jwt_secret),
-                &Validation::default(),
-            ) {
-                Ok(data) => {
-                    let claims = data.claims;
-                    if claims.ip != ip || claims.sub != sid {
-                        false
-                    } else {
-                        let mut issued = state.issued_tokens.lock().await;
-                        // Single-use check via JTI
-                        if let Some((_, _, _)) = issued.remove(&claims.jti) {
-                            true
+    let managed_permissions = match state.token_store.lock().await.authenticate(&token) {
+        Ok(permissions) => permissions,
+        Err(error) => {
+            tracing::error!(event = "managed_token_lookup_failed", error = %error);
+            return (StatusCode::SERVICE_UNAVAILABLE, "token service unavailable").into_response();
+        }
+    };
+    let permissions = if let Some(permissions) = managed_permissions {
+        Some(permissions.into_iter().collect::<HashSet<_>>())
+    } else {
+        match &state.auth_mode {
+            AuthMode::Fixed(expected) if fixed_token_matches(&token, expected) => {
+                Some(default_token_permissions())
+            }
+            AuthMode::Fixed(_) => None,
+            AuthMode::Ephemeral => {
+                let ip = extract_real_ip(&addr, &headers);
+                match decode::<Claims>(
+                    &token,
+                    &DecodingKey::from_secret(&state.jwt_secret),
+                    &Validation::default(),
+                ) {
+                    Ok(data) => {
+                        let claims = data.claims;
+                        if claims.ip != ip || claims.sub != sid {
+                            None
                         } else {
-                            tracing::warn!("Token JTI {} not found or already used", claims.jti);
-                            false
+                            let mut issued = state.issued_tokens.lock().await;
+                            if issued.remove(&claims.jti).is_some() {
+                                Some(default_token_permissions())
+                            } else {
+                                None
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    tracing::error!("JWT validation failed: {}", e);
-                    false
+                    Err(error) => {
+                        tracing::warn!(event = "jwt_validation_failed", error = %error);
+                        None
+                    }
                 }
             }
         }
     };
 
-    if !token_ok {
+    let Some(permissions) = permissions else {
+        state.metrics.auth_failures_total.inc();
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
-    }
+    };
 
-    ws.on_upgrade(move |socket| client_ws(socket, state, sid))
+    ws.on_upgrade(move |socket| client_ws(socket, state, sid, permissions))
+}
+
+fn default_token_permissions() -> HashSet<String> {
+    ["tunnel:connect".to_string(), "tunnel:proxy".to_string()]
+        .into_iter()
+        .collect()
 }
 
 pub async fn token_endpoint(
@@ -446,10 +615,8 @@ pub async fn token_endpoint(
             .unwrap_or("");
 
         if provided_key != required_key {
-            tracing::warn!(
-                "Unauthorized /token access attempt from {}",
-                extract_real_ip(&addr, &headers)
-            );
+            state.metrics.auth_failures_total.inc();
+            tracing::warn!(event = "token_endpoint_auth_failed");
             return (StatusCode::UNAUTHORIZED, "unauthorized access").into_response();
         }
     }
@@ -469,6 +636,7 @@ pub async fn token_endpoint(
                     *count = 1;
                     *start = now;
                 } else if *count >= RL_MAX_PER_WINDOW {
+                    state.metrics.rate_limited_total.inc();
                     let retry_after = RL_WINDOW_SECS - elapsed;
                     return axum::http::Response::builder()
                         .status(StatusCode::TOO_MANY_REQUESTS)
@@ -521,7 +689,7 @@ pub async fn token_endpoint(
     ) {
         Ok(t) => t,
         Err(e) => {
-            tracing::error!("Failed to encode JWT: {}", e);
+            tracing::error!(event = "jwt_encode_failed", error = %e);
             return (StatusCode::INTERNAL_SERVER_ERROR, "token generation failed").into_response();
         }
     };
@@ -556,9 +724,25 @@ pub async fn token_endpoint(
         .into_response()
 }
 
-pub async fn client_ws(stream: WebSocket, state: Arc<AppState>, sid: String) {
+pub async fn client_ws(
+    stream: WebSocket,
+    state: Arc<AppState>,
+    sid: String,
+    permissions: HashSet<String>,
+) {
     state.metrics.active_sessions.inc();
-    tracing::info!("Client connected via WebSocket for session {}", sid);
+    state.metrics.active_connections.inc();
+    state.metrics.tunnels_online.inc();
+    state.metrics.connections_total.inc();
+    {
+        let mut seen_sessions = state.seen_sessions.lock().await;
+        if seen_sessions.insert(sid.clone(), Instant::now()).is_some() {
+            state.metrics.reconnects_total.inc();
+        } else {
+            state.metrics.tunnels_total.inc();
+        }
+    }
+    tracing::info!(event = "tunnel_connected");
 
     let (mut ws_tx, mut ws_rx) = stream.split();
 
@@ -568,6 +752,7 @@ pub async fn client_ws(stream: WebSocket, state: Arc<AppState>, sid: String) {
     // Create session state and store
     let session_state = Arc::new(SessionState {
         outbound_tx: out_tx.clone(),
+        permissions,
         pending: Mutex::new(HashMap::new()),
         _created_at: Instant::now(),
         last_seen: Mutex::new(Instant::now()),
@@ -583,7 +768,7 @@ pub async fn client_ws(stream: WebSocket, state: Arc<AppState>, sid: String) {
 
     // Task: forward outbound messages to websocket
     let write_session = session_state.clone();
-    let write_task = tokio::spawn(async move {
+    let mut write_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             let text = serde_json::to_string(&msg).unwrap();
             if ws_tx.send(Message::Text(text.into())).await.is_err() {
@@ -600,7 +785,7 @@ pub async fn client_ws(stream: WebSocket, state: Arc<AppState>, sid: String) {
     // Task: read inbound messages from websocket (responses from client)
     let read_state = state.clone();
     let read_sid = sid.clone();
-    let read_task = tokio::spawn(async move {
+    let mut read_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
             // update last_seen on any inbound WS message
             if let Some(sess) = read_state.sessions.read().await.get(&read_sid).cloned() {
@@ -620,15 +805,27 @@ pub async fn client_ws(stream: WebSocket, state: Arc<AppState>, sid: String) {
                         }
                     }
                     Err(e) => {
-                        tracing::error!("Failed to parse client message: {}", e);
+                        tracing::error!(event = "client_message_parse_failed", error = %e);
                     }
                 }
             }
         }
     });
 
-    // Wait for either side to finish (disconnect)
-    let _ = tokio::join!(write_task, read_task);
+    tokio::select! {
+        result = &mut write_task => {
+            read_task.abort();
+            if let Err(error) = result {
+                tracing::warn!(event = "websocket_writer_stopped", error = %error);
+            }
+        }
+        result = &mut read_task => {
+            write_task.abort();
+            if let Err(error) = result {
+                tracing::warn!(event = "websocket_reader_stopped", error = %error);
+            }
+        }
+    }
 
     // Remove session on disconnect
     {
@@ -636,12 +833,77 @@ pub async fn client_ws(stream: WebSocket, state: Arc<AppState>, sid: String) {
         sessions.remove(&sid);
     }
     state.metrics.active_sessions.dec();
+    state.metrics.active_connections.dec();
+    state.metrics.tunnels_online.dec();
 
-    tracing::info!("Client disconnected for session {}", sid);
+    tracing::info!(event = "tunnel_disconnected");
 }
 
 pub async fn health() -> &'static str {
     "ok"
+}
+
+pub async fn server_health(State(state): State<Arc<AppState>>) -> axum::Json<ServerHealth> {
+    let active_tunnels = state.sessions.read().await.len();
+    axum::Json(ServerHealth {
+        status: "ok",
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        active_tunnels,
+    })
+}
+
+pub async fn readiness() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({ "status": "ready" }))
+}
+
+pub async fn tunnel_health(
+    Path(sid): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let Some(session) = ({ state.sessions.read().await.get(&sid).cloned() }) else {
+        return (StatusCode::NOT_FOUND, "tunnel not found").into_response();
+    };
+
+    let last_seen_elapsed = session.last_seen.lock().await.elapsed();
+    let last_seen_secs_ago = last_seen_elapsed.as_secs();
+    let last_seen = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(last_seen_secs_ago);
+    let healthy = !session.outbound_tx.is_closed();
+    let (sampled_requests, errors) = {
+        let access_log = session.access_log.lock().await;
+        (
+            access_log.len(),
+            access_log
+                .iter()
+                .filter(|entry| entry.status >= 500)
+                .count(),
+        )
+    };
+    let error_rate = if sampled_requests == 0 {
+        0.0
+    } else {
+        errors as f64 / sampled_requests as f64
+    };
+    let body = TunnelHealth {
+        session_id: sid,
+        healthy,
+        connection_state: if healthy { "connected" } else { "disconnected" },
+        last_seen,
+        last_seen_secs_ago,
+        error_rate,
+        sampled_requests,
+        uptime_secs: session._created_at.elapsed().as_secs(),
+    };
+
+    let status = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, axum::Json(body)).into_response()
 }
 
 pub async fn session_log(Path(sid): Path<String>, State(state): State<Arc<AppState>>) -> Response {
@@ -712,8 +974,9 @@ pub async fn proxy_logic(
     req: Request<axum::body::Body>,
 ) -> Response {
     state.metrics.proxy_requests.inc();
+    state.metrics.requests_total.inc();
     let _timer = state.metrics.proxy_latency_seconds.start_timer();
-    tracing::info!("-> PROXY_HANDLER: sid='{}', path='{}'", sid, path);
+    let _request_timer = state.metrics.request_latency.start_timer();
     let start = Instant::now();
 
     // Rate limiting per IP
@@ -730,6 +993,7 @@ pub async fn proxy_logic(
                     *count = 1;
                     *start_time = now;
                 } else if *count >= PROXY_RL_MAX_PER_WINDOW {
+                    state.metrics.rate_limited_total.inc();
                     let retry_after = PROXY_RL_WINDOW_SECS - elapsed;
                     return axum::http::Response::builder()
                         .status(StatusCode::TOO_MANY_REQUESTS)
@@ -767,12 +1031,16 @@ pub async fn proxy_logic(
     // Lookup session
     let maybe_sess = { state.sessions.read().await.get(&sid).cloned() };
     let Some(sess) = maybe_sess else {
+        state.metrics.request_errors_total.inc();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "no tunnel client for session",
         )
             .into_response();
     };
+    if !sess.permissions.contains("tunnel:proxy") {
+        return (StatusCode::FORBIDDEN, "token cannot proxy requests").into_response();
+    }
 
     // mark activity
     {
@@ -800,6 +1068,7 @@ pub async fn proxy_logic(
     // Track request body size
     let req_body_size = body_bytes.len() as u64;
     sess.bytes_in.fetch_add(req_body_size, Ordering::SeqCst);
+    state.metrics.bytes_in_total.inc_by(req_body_size as f64);
 
     let (body_b64, is_compressed) = compress_body(&body_bytes);
 
@@ -828,6 +1097,7 @@ pub async fn proxy_logic(
     {
         let mut pending = sess.pending.lock().await;
         pending.remove(&id);
+        state.metrics.request_errors_total.inc();
         // log failure
         let dur_ms = start.elapsed().as_millis();
         {
@@ -845,13 +1115,12 @@ pub async fn proxy_logic(
                 log.drain(0..drop_n);
             }
         }
-        tracing::info!(
-            "PROXY {} {} -> {} in {}ms (sid={})",
-            method,
-            uri_str,
-            StatusCode::BAD_GATEWAY.as_u16(),
-            dur_ms,
-            sid
+        tracing::warn!(
+            event = "proxy_request_failed",
+            request_id = id,
+            method = %method,
+            status = StatusCode::BAD_GATEWAY.as_u16(),
+            latency_ms = dur_ms
         );
         return (StatusCode::BAD_GATEWAY, "failed to send to tunnel client").into_response();
     }
@@ -860,6 +1129,7 @@ pub async fn proxy_logic(
     let resp = match tokio::time::timeout(std::time::Duration::from_secs(30), resp_rx).await {
         Ok(Ok(ClientToServer::ProxyResponse(r))) => r,
         Ok(Err(_)) => {
+            state.metrics.request_errors_total.inc();
             let dur_ms = start.elapsed().as_millis();
             {
                 let mut log = sess.access_log.lock().await;
@@ -876,17 +1146,17 @@ pub async fn proxy_logic(
                     log.drain(0..drop_n);
                 }
             }
-            tracing::info!(
-                "PROXY {} {} -> {} in {}ms (sid={})",
-                method,
-                uri_str,
-                StatusCode::BAD_GATEWAY.as_u16(),
-                dur_ms,
-                sid
+            tracing::warn!(
+                event = "proxy_request_failed",
+                request_id = id,
+                method = %method,
+                status = StatusCode::BAD_GATEWAY.as_u16(),
+                latency_ms = dur_ms
             );
             return (StatusCode::BAD_GATEWAY, "tunnel closed").into_response();
         }
         Err(_) => {
+            state.metrics.request_errors_total.inc();
             // Timeout
             let mut pending = sess.pending.lock().await;
             pending.remove(&id);
@@ -906,13 +1176,12 @@ pub async fn proxy_logic(
                     log.drain(0..drop_n);
                 }
             }
-            tracing::info!(
-                "PROXY {} {} -> {} in {}ms (sid={})",
-                method,
-                uri_str,
-                StatusCode::GATEWAY_TIMEOUT.as_u16(),
-                dur_ms,
-                sid
+            tracing::warn!(
+                event = "proxy_request_failed",
+                request_id = id,
+                method = %method,
+                status = StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                latency_ms = dur_ms
             );
             return (StatusCode::GATEWAY_TIMEOUT, "upstream timeout").into_response();
         }
@@ -993,11 +1262,15 @@ pub async fn proxy_logic(
 
     // Track response body size
     sess.bytes_out.fetch_add(resp_body_size, Ordering::SeqCst);
+    state.metrics.bytes_out_total.inc_by(resp_body_size as f64);
 
     let response = builder
         .body(axum::body::Body::from(body))
         .unwrap()
         .into_response();
+    if response.status().is_server_error() {
+        state.metrics.request_errors_total.inc();
+    }
 
     // lightweight logging
     let dur_ms = start.elapsed().as_millis();
@@ -1021,12 +1294,11 @@ pub async fn proxy_logic(
     sess.request_count.fetch_add(1, Ordering::SeqCst);
 
     tracing::info!(
-        "PROXY {} {} -> {} in {}ms (sid={})",
-        method,
-        uri_str,
-        response.status().as_u16(),
-        dur_ms,
-        sid
+        event = "proxy_request_completed",
+        request_id = id,
+        method = %method,
+        status = response.status().as_u16(),
+        latency_ms = dur_ms
     );
 
     response
@@ -1150,39 +1422,35 @@ pub async fn fallback_404(uri: Uri) -> Response {
 pub async fn api_tunnels(
     State(state): State<Arc<AppState>>,
 ) -> axum::response::Json<Vec<DashboardTunnelInfo>> {
-    let sessions = state.sessions.read().await;
+    let sessions: Vec<_> = state
+        .sessions
+        .read()
+        .await
+        .iter()
+        .map(|(sid, session)| (sid.clone(), session.clone()))
+        .collect();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-
-    let tunnels: Vec<_> = sessions
-        .iter()
-        .map(|(sid, sess)| {
-            let last_seen = futures::executor::block_on(async {
-                let ls = sess.last_seen.lock().await;
-                ls.elapsed().as_secs()
-            });
-            let is_idle = last_seen > 30; // Idle if no activity for 30 seconds
-            let request_count = sess.request_count.load(Ordering::SeqCst);
-            let bytes_in = sess.bytes_in.load(Ordering::SeqCst);
-            let bytes_out = sess.bytes_out.load(Ordering::SeqCst);
-
-            DashboardTunnelInfo {
-                session_id: sid.clone(),
-                created_at: now - sess._created_at.elapsed().as_secs(),
-                last_seen: now - last_seen,
-                total_requests: request_count,
-                bytes_in,
-                bytes_out,
-                status: if is_idle {
-                    "idle".to_string()
-                } else {
-                    "active".to_string()
-                },
-            }
-        })
-        .collect();
+    let mut tunnels = Vec::with_capacity(sessions.len());
+    for (sid, sess) in sessions {
+        let last_seen_elapsed = sess.last_seen.lock().await.elapsed().as_secs();
+        let is_idle = last_seen_elapsed > 30;
+        tunnels.push(DashboardTunnelInfo {
+            session_id: sid,
+            created_at: now.saturating_sub(sess._created_at.elapsed().as_secs()),
+            last_seen: now.saturating_sub(last_seen_elapsed),
+            total_requests: sess.request_count.load(Ordering::SeqCst),
+            bytes_in: sess.bytes_in.load(Ordering::SeqCst),
+            bytes_out: sess.bytes_out.load(Ordering::SeqCst),
+            status: if is_idle {
+                "idle".to_string()
+            } else {
+                "active".to_string()
+            },
+        });
+    }
 
     axum::response::Json(tunnels)
 }
@@ -1198,7 +1466,7 @@ pub async fn api_stats(State(state): State<Arc<AppState>>) -> axum::response::Js
     axum::response::Json(DashboardStats {
         active_sessions: sessions.len(),
         total_requests,
-        uptime_secs: 0, // TODO: Track server uptime
+        uptime_secs: state.started_at.elapsed().as_secs(),
     })
 }
 
@@ -1206,7 +1474,7 @@ pub async fn api_stats(State(state): State<Arc<AppState>>) -> axum::response::Js
 pub async fn api_requests(
     State(state): State<Arc<AppState>>,
 ) -> axum::response::Json<Vec<DashboardRequest>> {
-    let sessions = state.sessions.read().await;
+    let sessions: Vec<_> = state.sessions.read().await.values().cloned().collect();
     let mut all_requests = Vec::new();
 
     let now = SystemTime::now()
@@ -1214,8 +1482,8 @@ pub async fn api_requests(
         .unwrap()
         .as_secs();
 
-    for sess in sessions.values() {
-        let log = futures::executor::block_on(async { sess.access_log.lock().await.clone() });
+    for sess in sessions {
+        let log = sess.access_log.lock().await.clone();
 
         for entry in log {
             all_requests.push(DashboardRequest {

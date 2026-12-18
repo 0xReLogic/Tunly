@@ -58,12 +58,12 @@ fn generate_session_id() -> String {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
+    tunly::init_tracing();
     let args = ClientArgs::parse();
     // Initialize Rustls crypto provider (required for rustls 0.23 when using ring)
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    tracing::info!("Running Tunly Client. Press Ctrl+C to exit.");
+    tracing::info!(event = "client_started");
 
     let http = reqwest::Client::builder()
         .build()
@@ -84,59 +84,53 @@ async fn main() {
     // Acquire token/session
     let mut token_session = if let Some(url) = args.token_url.clone() {
         match http.get(&url).send().await {
-            Ok(resp) => {
-                match resp.error_for_status() {
-                    Ok(ok) => {
-                        let ctype = ok
-                            .headers()
-                            .get(reqwest::header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_string();
-                        let bytes = ok.bytes().await.unwrap_or_default();
-                        let body_str = String::from_utf8_lossy(&bytes);
-                        if ctype.contains("application/json")
-                            || body_str.trim_start().starts_with('{')
-                        {
-                            match serde_json::from_slice::<TokenSession>(&bytes) {
-                                Ok(mut ts) => {
-                                    if ts.token.trim().is_empty() {
-                                        tracing::error!("token-url JSON missing token, prompting manual token...");
-                                        ts.token = String::new();
-                                    }
-                                    ts
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok) => {
+                    let ctype = ok
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let bytes = ok.bytes().await.unwrap_or_default();
+                    let body_str = String::from_utf8_lossy(&bytes);
+                    if ctype.contains("application/json") || body_str.trim_start().starts_with('{')
+                    {
+                        match serde_json::from_slice::<TokenSession>(&bytes) {
+                            Ok(mut ts) => {
+                                if ts.token.trim().is_empty() {
+                                    tracing::error!(event = "token_response_missing_token");
+                                    ts.token = String::new();
                                 }
-                                Err(e) => {
-                                    tracing::error!("failed to parse token-url JSON: {}. prompting manual token...", e);
-                                    TokenSession::default()
-                                }
+                                ts
                             }
-                        } else {
-                            let txt = body_str.trim().to_string();
-                            if txt.is_empty() {
-                                tracing::error!(
-                                    "token-url returned empty body, prompting manual token..."
-                                );
+                            Err(e) => {
+                                tracing::error!(event = "token_response_invalid_json", error = %e);
                                 TokenSession::default()
-                            } else {
-                                TokenSession {
-                                    token: txt,
-                                    ..Default::default()
-                                }
+                            }
+                        }
+                    } else {
+                        let txt = body_str.trim().to_string();
+                        if txt.is_empty() {
+                            tracing::error!(
+                                "token-url returned empty body, prompting manual token..."
+                            );
+                            TokenSession::default()
+                        } else {
+                            TokenSession {
+                                token: txt,
+                                ..Default::default()
                             }
                         }
                     }
-                    Err(e) => {
-                        tracing::error!("token-url error: {}. prompting manual token...", e);
-                        TokenSession::default()
-                    }
                 }
-            }
-            Err(e) => {
-                tracing::error!(
-                    "failed to fetch token-url: {}. prompting manual token...",
-                    e
-                );
+                Err(_) => {
+                    tracing::error!(event = "token_endpoint_rejected_request");
+                    TokenSession::default()
+                }
+            },
+            Err(_) => {
+                tracing::error!(event = "token_endpoint_request_failed");
                 TokenSession::default()
             }
         }
@@ -182,32 +176,26 @@ async fn main() {
                                         // proceed to connect with freshly fetched token
                                         // (skip manual prompt)
                                     } else {
-                                        tracing::error!("token-url JSON missing token, falling back to manual prompt...");
+                                        tracing::error!(event = "token_response_missing_token");
                                     }
                                 } else {
-                                    tracing::error!("failed to parse token-url JSON, falling back to manual prompt...");
+                                    tracing::error!(event = "token_response_invalid_json");
                                 }
                             } else {
                                 let txt = body_str.trim().to_string();
                                 if !txt.is_empty() {
                                     token_session.token = txt;
                                 } else {
-                                    tracing::error!("token-url returned empty body, falling back to manual prompt...");
+                                    tracing::error!(event = "token_response_empty");
                                 }
                             }
                         }
-                        Err(e) => {
-                            tracing::error!(
-                                "token-url error: {}. falling back to manual prompt...",
-                                e
-                            );
+                        Err(_) => {
+                            tracing::error!(event = "token_endpoint_rejected_request");
                         }
                     },
-                    Err(e) => {
-                        tracing::error!(
-                            "failed to fetch token-url: {}. falling back to manual prompt...",
-                            e
-                        );
+                    Err(_) => {
+                        tracing::error!(event = "token_endpoint_request_failed");
                     }
                 }
             }
@@ -237,9 +225,9 @@ async fn main() {
         );
 
         attempt += 1;
-        tracing::info!("Connecting to {} (attempt #{})...", ws_url, attempt);
+        tracing::info!(event = "websocket_connecting", attempt);
         if attempt == 1 {
-            tracing::info!("If server is not running yet, please wait. Waking up server...");
+            tracing::info!(event = "waiting_for_server");
         }
 
         let mut req = ws_url
@@ -267,11 +255,9 @@ async fn main() {
                     .unwrap_or(false);
 
                 if compressed {
-                    tracing::info!("Connected! WebSocket compression: ENABLED");
+                    tracing::info!(event = "websocket_connected", compression = true);
                 } else {
-                    tracing::info!(
-                        "Connected! WebSocket compression: DISABLED (not supported by server)"
-                    );
+                    tracing::info!(event = "websocket_connected", compression = false);
                 }
 
                 // Token valid; ask for local address before starting proxying
@@ -294,13 +280,15 @@ async fn main() {
                 } else {
                     format!("http://{}/s/{}/", remote_host, token_session.session)
                 };
-                tracing::info!("Public URL: {}", public_http);
+                println!("Public URL: {}", public_http);
                 if token_session.expires_in > 0 {
-                    tracing::info!("Note: token expires in ~{}s", token_session.expires_in);
+                    tracing::info!(
+                        event = "token_expiry",
+                        expires_in_secs = token_session.expires_in
+                    );
                 }
 
-                tracing::info!("Connected. Waiting for requests...");
-                tracing::info!("Press Ctrl+C to exit.");
+                tracing::info!(event = "client_ready");
                 let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
                 // Outbound single-writer task with channel
@@ -329,7 +317,7 @@ async fn main() {
                     let msg = match msg_res {
                         Ok(m) => m,
                         Err(e) => {
-                            tracing::error!("WebSocket error: {}", e);
+                            tracing::error!(event = "websocket_read_failed", error = %e);
                             break;
                         }
                     };
@@ -341,12 +329,12 @@ async fn main() {
                                     serde_json::to_string(&ClientToServer::ProxyResponse(resp_msg))
                                         .expect("serialize response");
                                 if let Err(e) = out_tx.send(Message::Text(text.into())).await {
-                                    tracing::error!("Failed to send response over WS: {}", e);
+                                    tracing::error!(event = "websocket_send_failed", error = %e);
                                     break;
                                 }
                             }
                             Err(e) => {
-                                tracing::error!("Failed to parse server message: {}", e);
+                                tracing::error!(event = "server_message_parse_failed", error = %e);
                             }
                         },
                         Message::Ping(p) => {
@@ -383,9 +371,9 @@ async fn main() {
                         continue;
                     }
                 }
-                tracing::error!("Failed to connect: {}", e);
+                tracing::error!(event = "websocket_connect_failed");
                 if attempt <= 2 {
-                    tracing::info!("Server might be cold starting. Please wait...");
+                    tracing::info!(event = "waiting_for_server");
                 }
                 // Exponential backoff before reconnect (max 15s)
                 let backoff = 2u64.saturating_pow(attempt.min(4));
@@ -402,7 +390,6 @@ async fn handle_proxy(
     local_base: &str,
     req_msg: ProxyRequest,
 ) -> ProxyResponse {
-    tracing::info!("-> CLIENT received proxy request for URI: {}", &req_msg.uri);
     // Build URL to local server
     let url = if req_msg.uri.starts_with('/') {
         format!("{}{}", local_base, req_msg.uri)
@@ -460,11 +447,11 @@ async fn handle_proxy(
             let (body_b64, is_compressed) = tunly::compress_body(&bytes);
             let dur_ms = start.elapsed().as_millis();
             tracing::info!(
-                "LOCAL {} {} -> {} in {}ms",
+                event = "local_request_completed",
+                request_id = req_msg.id,
                 method,
-                req_msg.uri,
                 status,
-                dur_ms
+                latency_ms = dur_ms
             );
             ProxyResponse {
                 id: req_msg.id,
@@ -478,11 +465,11 @@ async fn handle_proxy(
             let msg = format!("upstream error: {}", err);
             let dur_ms = start.elapsed().as_millis();
             tracing::info!(
-                "LOCAL {} {} -> 502 in {}ms ({})",
+                event = "local_request_failed",
+                request_id = req_msg.id,
                 method,
-                req_msg.uri,
-                dur_ms,
-                err
+                status = 502,
+                latency_ms = dur_ms
             );
             let (body_b64, is_compressed) = tunly::compress_body(msg.as_bytes());
             ProxyResponse {

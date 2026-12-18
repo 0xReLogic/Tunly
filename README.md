@@ -113,7 +113,10 @@ Then:
 - **Server**: http://localhost:8080
 - **Dashboard**: http://localhost:3000
 
-The dashboard shows active tunnels, request logs, bandwidth usage, and system statistics. Get a token from the dashboard and start tunneling.
+The Compose quickstart uses HTTP on port 8080. For direct ACME TLS-ALPN, follow
+the binary or systemd setup below. The dashboard shows active tunnels, request
+logs, bandwidth usage, and system statistics. Get a token from the dashboard
+and start tunneling.
 
 ### Self-hosted setup (Binary)
 
@@ -277,10 +280,48 @@ When running server-only, use the API directly:
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/tunnels` | GET | List active tunnels with metadata |
+| `/api/tunnels/{session_id}/health` | GET | Tunnel connection state, last activity, uptime, and 5xx error rate among the last 50 logged requests |
 | `/api/stats` | GET | Server statistics (active sessions, total requests, uptime) |
 | `/api/requests` | GET | Recent request history (last 50 requests) |
+| `/health` | GET | Server health and uptime |
+| `/ready` | GET | Server readiness |
+| `/healthz` | GET | Plain-text health check for existing deployments |
+| `/metrics` | GET | Prometheus metrics |
 
-All endpoints return JSON and auto-refresh every 5 seconds on the dashboard.
+Dashboard API endpoints return JSON and auto-refresh every 5 seconds. `/metrics` returns Prometheus text format.
+
+### Managed tokens
+
+Set `TUNLY_ADMIN_KEY` to enable the token-management API. Send it in the `X-Admin-Key` header over HTTPS:
+
+```bash
+curl -H "X-Admin-Key: $TUNLY_ADMIN_KEY" https://your-server/admin/tokens
+curl -X POST https://your-server/admin/tokens \
+  -H "X-Admin-Key: $TUNLY_ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"created_by":"operator","expires_in_secs":2592000,"permissions":["tunnel:connect","tunnel:proxy"]}'
+```
+
+The create and rotate responses return the secret once; only its SHA-256 hash is stored. The list API returns metadata, never token secrets. `tunnel:connect` allows a WebSocket connection, while `tunnel:proxy` allows that connection to proxy HTTP requests. Omit `expires_in_secs` for a non-expiring token. Token metadata and revocations persist in `tokens.sqlite3` under `TUNLY_DATA_DIR` (default: `./.tunly`).
+
+- `GET /admin/tokens` — list token metadata
+- `POST /admin/tokens` — create a token (`created_by`, optional `expires_in_secs`, and `permissions`)
+- `POST /admin/tokens/revoke` — revoke by `{"id":"tok_..."}`
+- `POST /admin/tokens/rotate` — revoke and replace by `{"id":"tok_..."}`
+
+`TUNLY_ADMIN_KEY` is separate from `TUNLY_INTERNAL_KEY`, which only protects ephemeral `/token` issuance. Admin routes return `503` when token management is not configured.
+
+### Prometheus metrics and logs
+
+`GET /metrics` exports tunnel/connection totals, active connections, request totals and errors, latency, traffic bytes, reconnects, authentication failures, and rate-limit counters. Server and client logs are JSON lines and respect `RUST_LOG` (defaults to `info`). Request paths, query strings, session IDs, and token values are excluded from proxy log events.
+
+The dashboard lock-path microbenchmark compares the previous blocking lock access with the async snapshot implementation:
+
+```bash
+cargo run --manifest-path backend/Cargo.toml --release --example performance_benchmark
+```
+
+The backend integration suite also includes a concurrent proxy test.
 
 ---
 
@@ -292,6 +333,9 @@ You can configure Tunly using environment variables. See the `.env.example` file
   - `PORT` (from platform, e.g., Render, Koyeb) — server listens on this port automatically.
   - `TUNLY_TOKEN` — optional; if set, server uses fixed-token mode. If not set and `--token` is not provided, server uses ephemeral mode with `/token` issuance.
   - `TUNLY_INTERNAL_KEY` — optional; if set, restricts `/token` access to requests providing this key in the `X-Internal-Key` header (prevents direct `curl` requests to your backend).
+  - `TUNLY_ADMIN_KEY` — optional high-entropy secret that enables `/admin/tokens`.
+  - `TUNLY_DATA_DIR` — persistent data directory for managed token metadata (default: `./.tunly`).
+  - `TUNLY_ACME_DOMAINS`, `TUNLY_ACME_EMAILS`, `TUNLY_ACME_CACHE` — optional automatic TLS configuration.
 - **Client config**:
   - `config.txt` with `token: <value>` (tolerant to `token=`/`token:`/`tokenn`).
   - Or env `TUNLY_TOKEN`.
@@ -306,6 +350,13 @@ You can configure Tunly using environment variables. See the `.env.example` file
     - `TUNLY_TOKEN` (optional): set for Fixed mode; leave empty for Ephemeral mode (`/token` enabled)
     - `PORT`: injected automatically by Koyeb (no need to set)
   - Optional: add a custom domain; Koyeb will provision TLS automatically
+- **Deploy with systemd**:
+  - Install the server binary as `/usr/local/bin/tunly-server`.
+  - Install `deploy/systemd/tunly-server.service` into `/etc/systemd/system/`.
+  - Copy `deploy/examples/tunly-server.env.example` to `/etc/tunly/tunly-server.env`, set a unique `TUNLY_ADMIN_KEY` if token management is needed, and restrict the file to root (`chmod 0600`).
+  - For direct ACME TLS-ALPN, set `PORT=443`, configure the ACME domain/email, and allow inbound port 443. The unit grants only `CAP_NET_BIND_SERVICE` for this low-port bind.
+  - Run `systemctl daemon-reload && systemctl enable --now tunly-server`.
+  - The unit runs as an unprivileged dynamic user and persists token data and ACME state under `/var/lib/tunly`.
 
 ---
 
@@ -320,14 +371,8 @@ You can configure Tunly using environment variables. See the `.env.example` file
 
 ## Logs & Observability
 
-- **Server logs** each proxied request:
-  ```
-  PROXY GET / -> 200 in 16ms (sid=abc123)
-  ```
-- **Client logs** each local request it performs:
-  ```
-  LOCAL GET /api -> 200 in 8ms
-  ```
+- Server and client emit JSON logs with timestamp, severity, event, and relevant request status/latency fields.
+- Proxy logs omit request URLs, query strings, session IDs, and authentication secrets.
 - **Session log page** lists the last ~50 requests for a session:
   - URL: `http://<server>/s/<session>/_log`
   - Shows: Method, URI, Status, Duration (ms)
