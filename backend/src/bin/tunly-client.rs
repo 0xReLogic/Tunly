@@ -280,7 +280,9 @@ async fn main() {
                 } else {
                     format!("http://{}/s/{}/", remote_host, token_session.session)
                 };
-                println!("Public URL: {}", public_http);
+                if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                    println!("Public URL: {}", public_http);
+                }
                 if token_session.expires_in > 0 {
                     tracing::info!(
                         event = "token_expiry",
